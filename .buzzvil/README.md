@@ -12,14 +12,17 @@ This overlay preserves two integrations used by Buzzvil:
 
 The production base image is from upstream `version/2026.8.7`, commit
 `37f6d5ecba4c29ad63bb60b1f0fe742560dcb050`. The production Dockerfile pins the
-official multi-platform image index and replaces only six patched Python files.
-The remaining upstream code, dependencies and security fixes are retained.
-These patches are carried forward unchanged from the deployed `2026.8.3-cors-relaystate` image.
+official multi-platform image index and replaces eight patched Python files.
+The overlay includes the existing SAML and CORS patches and the OAuth2 device
+flow hardening from [Buzzvil PR #48](https://github.com/Buzzvil/authentik/pull/48).
+The device flow checks confidential client authentication during issuance and
+exchange and validates requested scopes against provider configuration.
 
-Official 2026.8.7 fixes
-[GHSA-hp5v-fgcf-jhrh](https://github.com/goauthentik/authentik/security/advisories/GHSA-hp5v-fgcf-jhrh).
-The overlay retains the upstream forwarding code and the existing eMudhra
-trust-store checks.
+Official 2026.8.7 fixes include
+[GHSA-hp5v-fgcf-jhrh](https://github.com/goauthentik/authentik/security/advisories/GHSA-hp5v-fgcf-jhrh)
+and [GHSA-jw8g-8f5p-9pwm](https://github.com/goauthentik/authentik/security/advisories/GHSA-jw8g-8f5p-9pwm).
+The overlay retains the upstream forwarding and policy execution code and the
+existing eMudhra trust-store checks.
 
 ## Build and publish
 
