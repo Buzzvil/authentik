@@ -4,7 +4,7 @@ name: build-patched-ghcr
 # 오버레이 패치 목록·경로는 .buzzvil/Dockerfile 참고 (SAML RelayState + OAuth2 CORS regex).
 #
 # 트리거: '<authentik version>-cors-relaystate' 형태의 태그 push
-#         (예: 2026.8.5-cors-relaystate).
+#         (예: 2026.8.7-cors-relaystate).
 #         태그명 = 이미지 태그 = release 태그 → 빌드와 release 가 항상 한 쌍으로 생성된다.
 #         (git 태그명이 'relaystate' 인 것은 최초 SAML 패치 시절의 관례일 뿐, 이미지에는
 #          Dockerfile 이 COPY 하는 모든 포크 패치가 포함된다.)
@@ -19,12 +19,13 @@ on:
   push:
     branches:
       - 'VULN-688/**'
+      - 'codex/VULN-2537-authentik-2026-8-7'
     tags:
       - '*-relaystate'
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "이미지 태그 (예: 2026.8.5-cors-relaystate). 이미지만 rebuild (release 미생성)."
+        description: "이미지 태그 (예: 2026.8.7-cors-relaystate). 이미지만 rebuild (release 미생성)."
         required: true
 
 permissions:
@@ -44,12 +45,12 @@ jobs:
 
       - name: Build isolated regression image
         run: |
-          docker build --pull -f .buzzvil/Dockerfile -t authentik-buzzvil:2026.8.5-test .
-          docker build -f .buzzvil/Dockerfile.test -t authentik-buzzvil:2026.8.5-regression .
+          docker build --pull -f .buzzvil/Dockerfile -t local/authentik:test .
+          docker build -f .buzzvil/Dockerfile.test -t local/authentik:regression .
 
       - name: Verify CA stores and installed tools
         run: |
-          docker run --rm -i --entrypoint python authentik-buzzvil:2026.8.5-test - <<'PY'
+          docker run --rm -i --entrypoint python local/authentik:test - <<'PY'
           import importlib.metadata
           import ssl
           import subprocess
@@ -91,7 +92,7 @@ jobs:
             -e AUTHENTIK_POSTGRESQL__PASSWORD=ci-only-test-password \
             -e AUTHENTIK_SECRET_KEY=ci-only-synthetic-key \
             -e PYTEST_ADDOPTS='--junitxml=/tmp/unittest.xml -o cache_dir=/tmp/pytest-cache' \
-            authentik-buzzvil:2026.8.5-regression
+            local/authentik:regression
 
   build:
     needs: verify

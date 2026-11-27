@@ -1,10 +1,10 @@
 # Overlay only the Buzzvil RelayState and OAuth2 CORS patches on the matching
 # upstream release. Keep all other upstream code, dependencies and security fixes.
-FROM ghcr.io/goauthentik/server:2026.8.5@sha256:602227a86455d6772e3d16b7d852713c4f864f40df5df894abd1285bb53979a5
+FROM ghcr.io/goauthentik/server:2026.8.7@sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7
 
 ARG SOURCE_REVISION
 LABEL org.opencontainers.image.source="https://github.com/Buzzvil/authentik" \
-      org.opencontainers.image.version="2026.8.5-cors-relaystate" \
+      org.opencontainers.image.version="2026.8.7-cors-relaystate" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 
 COPY --chown=authentik:authentik authentik/providers/saml/processors/authn_request_parser.py /authentik/providers/saml/processors/authn_request_parser.py
