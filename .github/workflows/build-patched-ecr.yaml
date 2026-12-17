@@ -1,0 +1,230 @@
+name: build-patched-ghcr
+
+# authentik 패치 이미지 빌드 + GitHub Release 를 함께 생성.
+# 오버레이 패치 목록·경로는 .buzzvil/Dockerfile 참고 (SAML RelayState + OAuth2 보안 수정 + WebAuthn userActivation 백포트).
+#
+# 트리거: '<authentik version>-cors-relaystate' 형태의 태그 push
+#         (예: 2026.8.7-cors-relaystate).
+#         태그명 = 이미지 태그 = release 태그 → 빌드와 release 가 항상 한 쌍으로 생성된다.
+#         (git 태그명이 'relaystate' 인 것은 최초 SAML 패치 시절의 관례일 뿐, 이미지에는
+#          Dockerfile 이 COPY 하는 모든 포크 패치가 포함된다.)
+#
+# 새 authentik 버전 릴리스 절차:
+#   1) 새 브랜치(buzzvil/*-<ver>)에서 .buzzvil/Dockerfile 의 FROM 을 그 버전으로 바꾸고
+#      포크 패치를 새 버전 코드에 맞춰 재적용한다.
+#   2) 그 커밋에 태그 '<ver>-cors-relaystate' 를 push
+#      → 이 워크플로우가 이미지 빌드 + release 생성.
+#   3) ops(buzz-k8s-resources) 의 global.image tag 를 갱신하고 로그인/CORS 재검증.
+on:
+  push:
+    branches:
+      - 'VULN-688/**'
+      - 'codex/VULN-2537-authentik-2026-8-7'
+      - 'fix/webauthn-user-activation-2026-8-7'
+    tags:
+      - '*-relaystate'
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "이미지 태그 (예: 2026.8.7-cors-relaystate). 이미지만 rebuild (release 미생성)."
+        required: true
+
+permissions:
+  contents: write   # release 생성
+  packages: write   # GHCR push
+
+jobs:
+  verify-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271  # v6.0.9
+
+      - name: Pin pnpm store directory
+        run: |
+          echo "PNPM_HOME=${RUNNER_TEMP}/pnpm-home" >> "$GITHUB_ENV"
+          echo "npm_config_store_dir=${RUNNER_TEMP}/pnpm-home/store" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v4
+        with:
+          node-version: "26.13.1"
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir web install --frozen-lockfile
+
+      - name: Lint and format check modified WebAuthn files
+        run: |
+          pnpm --dir web exec eslint --max-warnings 0 \
+            src/flow/stages/authenticator_validate/AuthenticatorValidateStageWebAuthn.ts \
+            src/flow/stages/authenticator_validate/AuthenticatorValidateStageWebAuthn.browser.test.ts
+          pnpm --dir web exec prettier --check \
+            src/flow/stages/authenticator_validate/AuthenticatorValidateStageWebAuthn.ts \
+            src/flow/stages/authenticator_validate/AuthenticatorValidateStageWebAuthn.browser.test.ts
+
+      - name: Type check and Lit analyse
+        run: |
+          pnpm --dir web run tsc
+          pnpm --dir web run lit-analyse
+
+      - name: Run WebAuthn browser tests
+        run: |
+          pnpm --dir web exec playwright install --with-deps chromium
+          pnpm --dir web exec vitest run --project "Browser Tests" \
+            src/flow/stages/authenticator_validate/AuthenticatorValidateStageWebAuthn.browser.test.ts
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - name: Build isolated regression image
+        run: |
+          docker build --pull -f .buzzvil/Dockerfile -t local/authentik:test .
+          docker build -f .buzzvil/Dockerfile.test -t local/authentik:regression .
+
+      - name: Verify CA stores and installed tools
+        run: |
+          docker run --rm -i --entrypoint python local/authentik:test - <<'PY'
+          import importlib.metadata
+          import ssl
+          import subprocess
+          import certifi
+
+          assert importlib.metadata.version("certifi") == "2026.10.19"
+          assert subprocess.check_output(["uv", "--version"], text=True).split()[:2] == ["uv", "0.13.4"]
+          ca_version = subprocess.check_output(["dpkg-query", "-W", "-f=${Version}", "ca-certificates"], text=True)
+          subprocess.run(["dpkg", "--compare-versions", ca_version, "ge", "20250419+deb13u1"], check=True)
+          blocked = {"emSign ECC Root CA - G3", "emSign Root TLS CA - G3", "AAA Certificate Services"}
+          for label, context in {"OS": ssl.create_default_context(), "certifi": ssl.create_default_context(cafile=certifi.where())}.items():
+              roots = context.get_ca_certs()
+              assert roots, label + ": empty trust store"
+              names = {value for cert in roots for rdn in cert["subject"] for key, value in rdn if key == "commonName"}
+              assert not names & blocked, label + ": compromised CA remains trusted"
+              print(label + ": patched CA store verified")
+          print("ca-certificates=" + ca_version)
+          PY
+
+      - name: Verify patched web bundle and runtime user
+        run: |
+          docker run --rm -i --entrypoint python local/authentik:test - <<'PY'
+          import os
+          from pathlib import Path
+          import authentik
+
+          assert os.getuid() == 1000, f"expected uid 1000, got {os.getuid()}"
+          assert authentik.authentik_full_version() == "2026.8.7", authentik.authentik_full_version()
+          for rel in (
+              "/web/dist/flow/FlowInterface-2026.8.7.js",
+              "/web/dist/styles/flow-2026.8.7.css",
+              "/web/dist/sfe/index.js",
+          ):
+              p = Path(rel)
+              assert p.is_file(), f"missing {rel}"
+              assert p.stat().st_uid == 1000, f"unexpected uid for {rel}: {p.stat().st_uid}"
+          flow_js = "\n".join(
+              p.read_text(encoding="utf-8", errors="ignore")
+              for p in sorted(Path("/web/dist/flow").rglob("*.js"))
+          )
+          assert "userActivation" in flow_js, "userActivation guard missing from /web/dist/flow bundle"
+          assert "Use your passkey or security key to authenticate." in flow_js, (
+              "WebAuthn prompt text missing from /web/dist/flow bundle"
+          )
+          print("Patched web bundle and runtime UID 1000 verified")
+          PY
+
+      - name: Run OAuth2 and SAML regression suites
+        env:
+          TEST_NETWORK: authentik-test-${{ github.run_id }}-${{ github.run_attempt }}
+          TEST_DATABASE: authentik-postgres-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          trap 'docker rm -f "$TEST_DATABASE" >/dev/null 2>&1 || true; docker network rm "$TEST_NETWORK" >/dev/null 2>&1 || true' EXIT
+          docker network create "$TEST_NETWORK"
+          docker run -d --name "$TEST_DATABASE" --network "$TEST_NETWORK" --network-alias postgres \
+            -e POSTGRES_DB=authentik -e POSTGRES_USER=authentik -e POSTGRES_PASSWORD=ci-only-test-password \
+            postgres:17.11-bookworm
+          for attempt in $(seq 1 30); do
+            if docker exec "$TEST_DATABASE" pg_isready -h 127.0.0.1 -U authentik; then break; fi
+            sleep 2
+          done
+          docker exec "$TEST_DATABASE" pg_isready -h 127.0.0.1 -U authentik
+          docker run --rm --network "$TEST_NETWORK" \
+            -e AUTHENTIK_POSTGRESQL__HOST=postgres \
+            -e AUTHENTIK_POSTGRESQL__NAME=authentik \
+            -e AUTHENTIK_POSTGRESQL__USER=authentik \
+            -e AUTHENTIK_POSTGRESQL__PASSWORD=ci-only-test-password \
+            -e AUTHENTIK_SECRET_KEY=ci-only-synthetic-key \
+            -e PYTEST_ADDOPTS='--junitxml=/tmp/unittest.xml -o cache_dir=/tmp/pytest-cache' \
+            local/authentik:regression
+
+  build:
+    needs: [verify, verify-web]
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_TAG: ${{ github.event.inputs.image_tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130  # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
+        with:
+          context: .
+          file: .buzzvil/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            SOURCE_REVISION=${{ github.sha }}
+          tags: ghcr.io/buzzvil/authentik:${{ env.IMAGE_TAG }}
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-cors-relaystate$ ]]; then
+            echo "unexpected release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release for $RELEASE_TAG already exists — skipping"
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG — Buzzvil patched authentik (SAML RelayState + OAuth2 CORS regex)" \
+              --notes "패치 이미지: \`ghcr.io/buzzvil/authentik:$RELEASE_TAG\` (multi-arch amd64/arm64, public). 오버레이 패치 목록·빌드·제거 조건은 .buzzvil/Dockerfile 및 저장소 README 참고." \
+              --verify-tag
+          fi

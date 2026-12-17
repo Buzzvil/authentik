@@ -39,6 +39,11 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
     @state()
     protected authenticating = false;
 
+    @state()
+    protected awaitingUserActivation = false;
+
+    #pendingAutoStart = false;
+
     transformedCredentialRequestOptions?: PublicKeyCredentialRequestOptions;
 
     protected async authenticate(): Promise<boolean> {
@@ -86,10 +91,13 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
             });
     }
 
-    public override updated(changedProperties: PropertyValues<this>): void {
-        super.updated(changedProperties);
+    public override willUpdate(changedProperties: PropertyValues<this>): void {
+        super.willUpdate(changedProperties);
 
         if (changedProperties.has("challenge") && this.challenge) {
+            this.errorMessage = undefined;
+            this.awaitingUserActivation = false;
+
             // convert certain members of the PublicKeyCredentialRequestOptions into
             // byte arrays as expected by the spec.
             const credentialRequestOptions = this.deviceChallenge
@@ -97,6 +105,22 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
             this.transformedCredentialRequestOptions =
                 transformCredentialRequestOptions(credentialRequestOptions);
 
+            if (navigator.userActivation && !navigator.userActivation.isActive) {
+                this.awaitingUserActivation = true;
+                this.authenticating = false;
+                this.#pendingAutoStart = false;
+                return;
+            }
+
+            this.#pendingAutoStart = true;
+        }
+    }
+
+    public override updated(changedProperties: PropertyValues<this>): void {
+        super.updated(changedProperties);
+
+        if (this.#pendingAutoStart) {
+            this.#pendingAutoStart = false;
             this.tryAuthenticating();
         }
     }
@@ -106,6 +130,8 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
             return;
         }
 
+        this.awaitingUserActivation = false;
+        this.errorMessage = undefined;
         this.authenticating = true;
 
         return this.authenticate()
@@ -125,11 +151,16 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
     protected override render(): SlottedTemplateResult {
         return html`<form class="pf-c-form">
             ${this.renderUserInfo()}
-            <ak-empty-state ?loading="${this.authenticating}" icon="fa-times">
+            <ak-empty-state
+                ?loading="${this.authenticating}"
+                icon=${this.awaitingUserActivation ? "fa-key" : "fa-times"}
+            >
                 <span
                     >${this.authenticating
                         ? msg("Authenticating...")
-                        : this.errorMessage || msg("Loading")}</span
+                        : this.awaitingUserActivation
+                          ? msg("Use your passkey or security key to authenticate.")
+                          : this.errorMessage || msg("Loading")}</span
                 >
             </ak-empty-state>
             ${!this.authenticating || this.showBackButton
@@ -141,7 +172,9 @@ export class AuthenticatorValidateStageWebAuthn extends BaseDeviceStage<
                                 @click=${this.tryAuthenticating}
                                 type="button"
                             >
-                                ${msg("Retry authentication")}
+                                ${this.awaitingUserActivation
+                                    ? msg("Authenticate")
+                                    : msg("Retry authentication")}
                             </button>`
                           : nothing}
                       ${this.renderReturnToDevicePicker()}
