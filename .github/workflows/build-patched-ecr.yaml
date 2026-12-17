@@ -138,13 +138,16 @@ jobs:
               p = Path(rel)
               assert p.is_file(), f"missing {rel}"
               assert p.stat().st_uid == 1000, f"unexpected uid for {rel}: {p.stat().st_uid}"
-          flow_js = "\n".join(
+          webauthn_chunks = [
               p.read_text(encoding="utf-8", errors="ignore")
-              for p in sorted(Path("/web/dist/flow").rglob("*.js"))
-          )
-          assert "userActivation" in flow_js, "userActivation guard missing from /web/dist/flow bundle"
-          assert "Use your passkey or security key to authenticate." in flow_js, (
-              "WebAuthn prompt text missing from /web/dist/flow bundle"
+              for p in sorted(Path("/web/dist").rglob("*.js"))
+              if "ak-stage-authenticator-validate-webauthn" in p.read_text(encoding="utf-8", errors="ignore")
+          ]
+          assert webauthn_chunks, "ak-stage-authenticator-validate-webauthn chunk missing from /web/dist"
+          bundle = "\n".join(webauthn_chunks)
+          assert "userActivation" in bundle, "userActivation guard missing from WebAuthn bundle"
+          assert "Use your passkey or security key to authenticate." in bundle, (
+              "WebAuthn prompt text missing from WebAuthn bundle"
           )
           print("Patched web bundle and runtime UID 1000 verified")
           PY

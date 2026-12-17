@@ -159,7 +159,9 @@ describe("AuthenticatorValidateStageWebAuthn", () => {
         stage.challenge = challengeOf();
 
         await vi.waitFor(() => expect(retryButton(stage)).toBeDefined());
-        expect(stage.shadowRoot?.textContent).toContain("Authentication was cancelled or timed out");
+        expect(stage.shadowRoot?.textContent).toContain(
+            "Authentication was cancelled or timed out",
+        );
         expect(submit).not.toHaveBeenCalled();
 
         retryButton(stage)!.click();
